@@ -147,6 +147,17 @@ class ExecutionLog:
         }
 
 
+INDEX_NAME_RE = re.compile(
+    r'^CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?([\w\."]+)\s+ON\b',
+    re.IGNORECASE)
+
+
+def concurrent_index_name(sql: str) -> str | None:
+    """Index name if sql is CREATE [UNIQUE] INDEX CONCURRENTLY, else None."""
+    m = INDEX_NAME_RE.match(sql.strip())
+    return m.group(1).replace('"', "") if m else None
+
+
 SKIP_RE = re.compile(r"^(BEGIN|COMMIT|ROLLBACK|START TRANSACTION|END)\b", re.IGNORECASE)
 
 
@@ -180,13 +191,35 @@ class MigrationExecutor:
                         return log
         return log
 
+    @staticmethod
+    async def _index_valid(conn: psycopg.AsyncConnection, name: str) -> bool | None:
+        """True/False from pg_index.indisvalid, or None if the index does not exist."""
+        cur = await conn.execute(
+            "SELECT i.indisvalid FROM pg_index i WHERE i.indexrelid = to_regclass(%s)", (name,))
+        row = await cur.fetchone()
+        return None if row is None else bool(row[0])
+
     async def _run_one(self, conn: psycopg.AsyncConnection, phase: str, sql: str) -> StatementResult:
         mode = lock_mode_for(sql)
         retries = 0
+        index_name = concurrent_index_name(sql)
+        if index_name:
+            # A failed CONCURRENTLY build leaves an INVALID index. IF NOT EXISTS would
+            # then skip the name, so drop a leftover invalid index before building.
+            try:
+                if await self._index_valid(conn, index_name) is False:
+                    await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
+            except Exception as exc:
+                return StatementResult(sql, phase, mode, 0.0, 0, False,
+                                       f"could not clean invalid index {index_name}: {exc}")
         while True:
             t0 = time.perf_counter()
             try:
                 await conn.execute(sql)
+                if index_name and await self._index_valid(conn, index_name) is False:
+                    await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
+                    return StatementResult(sql, phase, mode, (time.perf_counter() - t0) * 1000, retries, False,
+                                           f"index {index_name} was built INVALID (indisvalid=false); dropped it")
                 return StatementResult(sql, phase, mode, (time.perf_counter() - t0) * 1000, retries)
             except psycopg.errors.LockNotAvailable as exc:
                 if retries >= LOCK_RETRIES:
